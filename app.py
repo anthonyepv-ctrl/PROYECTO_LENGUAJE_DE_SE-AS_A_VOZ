@@ -4,6 +4,10 @@ import numpy as np
 import time
 import os
 import sys
+import threading
+import av
+from collections import Counter
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
 
 # Asegurar importación de módulos locales en 'src'
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -65,21 +69,13 @@ st.markdown("""
         color: #047857;
         margin-bottom: 4px;
     }
-    .top3-box {
-        background-color: #F1F5F9;
-        border-radius: 8px;
-        padding: 10px 14px;
-        font-size: 0.95rem;
-        color: #334155;
-        margin-top: 8px;
-    }
 </style>
 """, unsafe_allow_html=True)
 
 st.markdown('<div class="main-title">🤟 Traductor de Lenguaje de Señas a Voz y Frases</div>', unsafe_allow_html=True)
 st.markdown('<div class="subtitle">Reconocimiento Inteligente de Señas (ASL) a Texto y Voz en Español</div>', unsafe_allow_html=True)
 
-# Descarga automática si no existen los modelos localmente (crucial para Streamlit Cloud)
+# Descarga automática si no existen los modelos localmente
 @st.cache_resource(show_spinner="Descargando pesos y configuración del modelo de Hugging Face...")
 def ensure_models_and_load():
     download_asl_models()
@@ -91,76 +87,139 @@ recognizer, tts = ensure_models_and_load()
 
 # Configuración lateral
 with st.sidebar:
-    st.header("⚙️ Configuración del Sistema")
+    st.header("⚙️ Configuración")
     confidence_thresh = st.slider(
         "Umbral de certeza mínima:",
         min_value=0.20,
         max_value=0.85,
         value=0.35,
-        step=0.05,
-        help="Ajusta la sensibilidad del modelo ante variaciones sutiles de la mano."
+        step=0.05
     )
     recognizer.confidence_threshold = confidence_thresh
     
     st.divider()
-    st.header("🗣️ Guía de Señas Oficiales (ASL)")
+    st.header("🗣️ Guía de Señas (ASL)")
     with st.expander("Ver lista de señas y expresiones", expanded=False):
         st.markdown("""
-        - **Hola:** Mano abierta cerca de la sien/frente saludando hacia afuera.
-        - **Gracias:** Mano plana saliendo de la barbilla/labios hacia adelante.
+        - **Hola:** Mano abierta cerca de la sien/frente saludando.
+        - **Gracias:** Mano plana saliendo de la barbilla hacia adelante.
         - **Por favor:** Mano plana frotando en círculo sobre el pecho.
         - **Agua:** Letra W (3 dedos) tocando los labios.
         - **Comer:** Yemas de los dedos juntas hacia la boca.
-        - **Beber:** Mano en forma de vaso ('C') inclinada a la boca.
+        - **Beber:** Mano en 'C' (vaso) inclinada a la boca.
         - **Sí:** Puño cerrado asintiendo arriba y abajo.
         - **No:** Índice y medio cerrándose contra el pulgar.
         - **Te quiero:** Gesto I-L-Y (pulgar, índice y meñique estirados).
-        - **Libro:** Dos manos juntas abriéndose como las páginas.
-        - **Letras dactilológicas:** L, Y, V, W, U, I, D, F, B, C, A, O, K.
+        - **Libro:** Dos manos juntas abriéndose.
+        - **Letras:** L, Y, V, W, U, I, D, F, B, C, A, O, K.
         """)
 
 # Inicializar estados de sesión
 if "sentence" not in st.session_state:
     st.session_state.sentence = []
 
-if "current_word" not in st.session_state:
-    st.session_state.current_word = None
-
-if "current_conf" not in st.session_state:
-    st.session_state.current_conf = 0.0
-
 if "audio_to_play" not in st.session_state:
     st.session_state.audio_to_play = None
 
-# Callback para agregar la palabra detectada
-def add_current_word():
-    word = st.session_state.get("current_word")
-    if word:
-        st.session_state.sentence.append(word)
+# Servidores STUN públicos de Google para WebRTC en la nube
+RTC_CONFIGURATION = RTCConfiguration(
+    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
+)
+
+# Procesador de video WebRTC para procesar cada fotograma del navegador del usuario
+class VideoProcessor(VideoProcessorBase):
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.detected_word = None
+        self.detected_conf = 0.0
+        self.history_buffer = []
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        # Espejar para vista natural
+        img = cv2.flip(img, 1)
+        
+        # Procesar con el reconocedor de ASL
+        ann_frame, pred_info = recognizer.process_frame(img)
+        label = pred_info.get("spanish_label")
+        conf = pred_info.get("confidence", 0.0)
+
+        # Filtro de estabilización
+        with self.lock:
+            if label:
+                self.history_buffer.append(label)
+                if len(self.history_buffer) > 6:
+                    self.history_buffer.pop(0)
+                counts = Counter(self.history_buffer)
+                most_common, count = counts.most_common(1)[0]
+                if count >= 3:
+                    self.detected_word = most_common
+                    self.detected_conf = conf
+            else:
+                if len(self.history_buffer) > 0:
+                    self.history_buffer.pop(0)
+                if len(self.history_buffer) == 0:
+                    self.detected_word = None
+                    self.detected_conf = 0.0
+
+        # Dibujar cartel sobre el video directamente
+        if self.detected_word:
+            cv2.rectangle(ann_frame, (10, 10), (420, 65), (0, 0, 0), -1)
+            cv2.putText(ann_frame, f"{self.detected_word} ({self.detected_conf*100:.0f}%)", (20, 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+
+        return av.VideoFrame.from_ndarray(ann_frame, format="bgr24")
 
 # Layout de dos columnas
 col_cam, col_info = st.columns([3, 2])
 
+with col_cam:
+    st.markdown("### 📷 Cámara Web")
+    
+    # WebRTC streamer para cámara en el navegador web (funciona en Streamlit Cloud y móvil)
+    webrtc_ctx = webrtc_streamer(
+        key="asl-translator",
+        mode=WebRtcMode.SENDRECV,
+        rtc_configuration=RTC_CONFIGURATION,
+        video_processor_factory=VideoProcessor,
+        media_stream_constraints={"video": True, "audio": False},
+        async_processing=True
+    )
+    
+    st.caption("ℹ️ Haz clic en **'START'** y permite el acceso a tu cámara cuando el navegador te lo solicite.")
+
+# Obtener la palabra actual desde el procesador de video
+current_stable_word = None
+current_stable_conf = 0.0
+
+if webrtc_ctx and webrtc_ctx.video_processor:
+    with webrtc_ctx.video_processor.lock:
+        current_stable_word = webrtc_ctx.video_processor.detected_word
+        current_stable_conf = webrtc_ctx.video_processor.detected_conf
+
 with col_info:
     st.markdown("### 💬 Oración en Construcción")
     
-    # Mostrar la oración actual
-    sentence_placeholder = st.empty()
+    # Oración actual
     frase_str = " ".join(st.session_state.sentence)
-    sentence_placeholder.markdown(f"""
+    st.markdown(f"""
     <div class="sentence-box">
-        <div class="sentence-text">{frase_str if frase_str else "<i>(Presiona '➕ Agregar a Oración' para añadir la seña actual)</i>"}</div>
+        <div class="sentence-text">{frase_str if frase_str else "<i>(Haz una seña y pulsa '➕ Agregar palabra' para formar tu frase)</i>"}</div>
     </div>
     """, unsafe_allow_html=True)
     
-    # Botones principales de control de oración
+    # Botones de control de oración
     col_b1, col_b2, col_b3 = st.columns([1.5, 1, 1])
     
     with col_b1:
-        btn_add = st.button("➕ Agregar a Oración", use_container_width=True, type="primary")
+        # Botón para añadir la palabra detectada
+        btn_add = st.button("➕ Agregar palabra", use_container_width=True, type="primary")
         if btn_add:
-            add_current_word()
-            st.rerun()
+            if current_stable_word:
+                st.session_state.sentence.append(current_stable_word)
+                st.rerun()
+            else:
+                st.warning("Mantén una seña frente a la cámara antes de presionar Agregar.")
 
     with col_b2:
         if st.button("⬅️ Borrar", use_container_width=True):
@@ -183,9 +242,9 @@ with col_info:
         if btn_speak:
             if st.session_state.sentence:
                 oracion_completa = " ".join(st.session_state.sentence)
-                # Locución asíncrona local (escritorio)
+                # Locución asíncrona local (si se corre en PC de escritorio)
                 tts.speak_async(oracion_completa)
-                # Audio para el navegador web (Streamlit Cloud o remoto)
+                # Audio para el navegador web (Streamlit Cloud o móvil)
                 audio_bytes = tts.generate_audio_bytes(oracion_completa)
                 st.session_state.audio_to_play = audio_bytes
             else:
@@ -195,98 +254,13 @@ with col_info:
         if st.session_state.audio_to_play:
             st.audio(st.session_state.audio_to_play, format="audio/mp3", autoplay=True)
 
-    st.markdown("### 🎯 Seña Detectada en Pantalla")
-    current_word_placeholder = st.empty()
-    top3_placeholder = st.empty()
-
-with col_cam:
-    st.markdown("### 📷 Cámara en Vivo")
-    run_camera = st.toggle("Activar Cámara Web", value=False)
-    frame_placeholder = st.empty()
-
-if run_camera:
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    
-    if not cap.isOpened():
-        st.error("No se pudo acceder a la cámara web. Verifica los permisos o asegúrate de que no esté en uso.")
+    st.markdown("### 🎯 Seña Fijada en Pantalla")
+    if current_stable_word:
+        st.markdown(f"""
+        <div class="pred-card">
+            <div class="word-active">{current_stable_word}</div>
+            <div>Certeza: <b>{current_stable_conf*100:.1f}%</b></div>
+        </div>
+        """, unsafe_allow_html=True)
     else:
-        # Buffer de estabilización para evitar fluctuaciones accidentales al mover ligeramente un dedo
-        history_buffer = []
-        stable_word = None
-        stable_conf = 0.0
-        
-        while run_camera:
-            ret, frame = cap.read()
-            if not ret:
-                st.warning("No se recibe señal de video.")
-                break
-                
-            frame = cv2.flip(frame, 1)
-            ann_frame, pred_info = recognizer.process_frame(frame)
-            
-            # Algoritmo de estabilización: requiere que una seña se mantenga consistente
-            detected_label = pred_info.get("spanish_label")
-            conf_val = pred_info.get("confidence", 0.0)
-            
-            if detected_label:
-                history_buffer.append(detected_label)
-                if len(history_buffer) > 6:
-                    history_buffer.pop(0)
-                # La palabra se vuelve estable si aparece en la mayoría de los últimos fotogramas
-                from collections import Counter
-                counts = Counter(history_buffer)
-                most_common_word, count = counts.most_common(1)[0]
-                if count >= 4:
-                    stable_word = most_common_word
-                    stable_conf = conf_val
-            else:
-                if len(history_buffer) > 0:
-                    history_buffer.pop(0)
-                if len(history_buffer) == 0:
-                    stable_word = None
-                    stable_conf = 0.0
-
-            # Actualizar estado de sesión para el botón
-            st.session_state.current_word = stable_word
-            st.session_state.current_conf = stable_conf
-
-            # Renderizar video
-            frame_rgb = cv2.cvtColor(ann_frame, cv2.COLOR_BGR2RGB)
-            frame_placeholder.image(frame_rgb, channels="RGB", use_container_width=True)
-            
-            # Mostrar tarjeta de seña actual
-            if stable_word:
-                current_word_placeholder.markdown(f"""
-                <div class="pred-card">
-                    <div class="word-active">{stable_word}</div>
-                    <div>Certeza estabilizada: <b>{stable_conf*100:.1f}%</b></div>
-                </div>
-                """, unsafe_allow_html=True)
-            else:
-                if pred_info.get("hands_detected"):
-                    current_word_placeholder.info("🖐️ Mano detectada. Mantén la seña firme para fijarla...")
-                else:
-                    current_word_placeholder.warning("⚠️ Coloca tus manos frente a la cámara.")
-
-            # Mostrar top 3 de apoyo
-            top3 = pred_info.get("top3", [])
-            if top3:
-                top_text = "<b>Candidatos alternativos:</b> " + ", ".join([f"{c['spanish']} ({c['prob']*100:.0f}%)" for c in top3[:3]])
-                top3_placeholder.markdown(f"<div class='top3-box'>{top_text}</div>", unsafe_allow_html=True)
-            else:
-                top3_placeholder.empty()
-
-            # Mantener la oración visible sin recargar todo el script
-            frase_act = " ".join(st.session_state.sentence)
-            sentence_placeholder.markdown(f"""
-            <div class="sentence-box">
-                <div class="sentence-text">{frase_act if frase_act else "<i>(Presiona '➕ Agregar a Oración' para añadir la seña actual)</i>"}</div>
-            </div>
-            """, unsafe_allow_html=True)
-            
-        cap.release()
-else:
-    frame_placeholder.info("Activa el interruptor 'Activar Cámara Web' para iniciar la detección.")
-    st.session_state.current_word = None
+        st.info("Coloca tu mano y realiza una seña. Aparecerá aquí para agregarla.")
