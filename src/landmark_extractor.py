@@ -1,6 +1,19 @@
 import numpy as np
-import mediapipe as mp
 import cv2
+
+# Importación robusta compatible tanto con import mp.solutions como con mediapipe.python.solutions
+try:
+    import mediapipe as mp
+    if hasattr(mp, 'solutions'):
+        mp_holistic = mp.solutions.holistic
+        mp_drawing = mp.solutions.drawing_utils
+        mp_drawing_styles = mp.solutions.drawing_styles
+    else:
+        raise AttributeError("No mp.solutions")
+except (AttributeError, ModuleNotFoundError):
+    import mediapipe.python.solutions.holistic as mp_holistic
+    import mediapipe.python.solutions.drawing_utils as mp_drawing
+    import mediapipe.python.solutions.drawing_styles as mp_drawing_styles
 
 class LandmarkExtractor:
     """
@@ -10,13 +23,13 @@ class LandmarkExtractor:
     que dependen de la posición respecto al rostro (como Hola y Gracias).
     """
     def __init__(self, min_detection_confidence=0.5, min_tracking_confidence=0.5):
-        self.mp_holistic = mp.solutions.holistic
+        self.mp_holistic = mp_holistic
         self.holistic = self.mp_holistic.Holistic(
             min_detection_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence
         )
-        self.mp_drawing = mp.solutions.drawing_utils
-        self.mp_drawing_styles = mp.solutions.drawing_styles
+        self.mp_drawing = mp_drawing
+        self.mp_drawing_styles = mp_drawing_styles
 
     def extract_landmarks(self, frame_bgr):
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
