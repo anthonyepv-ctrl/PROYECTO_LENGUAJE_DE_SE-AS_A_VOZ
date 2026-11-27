@@ -1,0 +1,14 @@
+streamlit>=1.35.0
+streamlit-webrtc>=0.47.0
+torch>=2.2.0
+torchvision>=0.17.0
+mediapipe==0.10.14
+opencv-python-headless>=4.9.0.80
+numpy>=1.24.0,<2.0.0
+huggingface-hub>=0.20.0
+gTTS>=2.5.0
+pyttsx3>=2.90
+comtypes>=1.4.0; sys_platform == 'win32'
+pypiwin32>=223; sys_platform == 'win32'
+pywin32>=306; sys_platform == 'win32'
+av>=11.0.0

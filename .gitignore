@@ -1,0 +1,25 @@
+# Entornos virtuales
+.venv/
+venv/
+env/
+ENV/
+
+# Python cache y compilación
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Modelos pesados (se descargan automáticamente de Hugging Face mediante download_model.py)
+models/best_model.pth
+
+# Documentos pesados y temporales
+*.docx
+Archivo-Guia/
+archivo-guia/
+
+# Archivos de sistema y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
