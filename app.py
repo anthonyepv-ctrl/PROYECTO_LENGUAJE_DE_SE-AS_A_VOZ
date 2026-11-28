@@ -5,6 +5,7 @@ import time
 import os
 import sys
 import threading
+import base64
 import av
 from collections import Counter
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
@@ -236,23 +237,38 @@ with col_info:
     st.markdown("---")
     
     # Botón para reproducir la oración completa
-    col_play, col_audio = st.columns([1.2, 1.8])
-    with col_play:
-        btn_speak = st.button("🔊 Reproducir Oración", use_container_width=True)
-        if btn_speak:
-            if st.session_state.sentence:
-                oracion_completa = " ".join(st.session_state.sentence)
-                # Locución asíncrona local (si se corre en PC de escritorio)
-                tts.speak_async(oracion_completa)
-                # Audio para el navegador web (Streamlit Cloud o móvil)
-                audio_bytes = tts.generate_audio_bytes(oracion_completa)
-                st.session_state.audio_to_play = audio_bytes
-            else:
-                st.warning("Agrega primero algunas palabras a la oración.")
-                
-    with col_audio:
-        if st.session_state.audio_to_play:
-            st.audio(st.session_state.audio_to_play, format="audio/mp3", autoplay=True)
+    btn_speak = st.button("🔊 Reproducir Oración en Voz Alta", use_container_width=True)
+    if btn_speak:
+        if st.session_state.sentence:
+            oracion_completa = " ".join(st.session_state.sentence)
+            # 1. Locución en el sistema local si se corre en escritorio
+            tts.speak_async(oracion_completa)
+            # 2. Generar audio MP3 para el navegador
+            audio_bytes = tts.generate_audio_bytes(oracion_completa)
+            st.session_state.audio_to_play = audio_bytes
+        else:
+            st.warning("Agrega primero algunas palabras a la oración.")
+            
+    # Reproductor HTML + Audio nativo de Streamlit
+    if st.session_state.audio_to_play:
+        b64_audio = base64.b64encode(st.session_state.audio_to_play).decode()
+        # Inyectar audio HTML con autoplay forzado por Javascript y reproductor visible
+        audio_html = f"""
+        <audio id="audioPlayer" autoplay controls style="width: 100%; margin-top: 8px;">
+            <source src="data:audio/mp3;base64,{b64_audio}" type="audio/mp3">
+            Tu navegador no soporta el reproductor de audio.
+        </audio>
+        <script>
+            var player = document.getElementById('audioPlayer');
+            if (player) {{
+                player.currentTime = 0;
+                player.play().catch(function(error) {{
+                    console.log("Autoplay bloqueado por políticas del navegador:", error);
+                }});
+            }}
+        </script>
+        """
+        st.components.v1.html(audio_html, height=65)
 
     st.markdown("### 🎯 Seña Fijada en Pantalla")
     if current_stable_word:
