@@ -1,45 +1,80 @@
 import os
-import threading
-import tempfile
 import io
-import pyttsx3
+import threading
+import functools
 from gtts import gTTS
+
+try:
+    import win32com.client
+    HAS_WIN32COM = True
+except ImportError:
+    HAS_WIN32COM = False
+
+try:
+    import pyttsx3
+    HAS_PYTTSX3 = True
+except ImportError:
+    HAS_PYTTSX3 = False
 
 class TextToSpeechManager:
     """
-    Gestor de síntesis de voz en español.
-    Soporta:
-    1. pyttsx3 (reproducción por altavoz local, funciona en Windows/Linux de escritorio).
-    2. gTTS en memoria (genera bytes MP3 reproducibles directamente en el navegador por st.audio,
-       imprescindible cuando la app se despliega en Streamlit Cloud o en un servidor remoto).
+    Gestor de síntesis de voz de ultra baja latencia (Zero-Latency Engine).
+    Utiliza SAPI.SpVoice nativo de Windows (asíncrono, 0ms de retardo)
+    y memoria caché LRU para streaming de audio MP3 en interfaces web.
     """
     def __init__(self):
-        self._engine = None
+        self._sapi_voice = None
+        self._init_sapi()
+
+    def _init_sapi(self):
+        if HAS_WIN32COM:
+            try:
+                self._sapi_voice = win32com.client.Dispatch("SAPI.SpVoice")
+                # Intentar configurar voz en español
+                for v in self._sapi_voice.GetVoices():
+                    desc = v.GetDescription().lower()
+                    if "spanish" in desc or "español" in desc or "helena" in desc or "sabina" in desc or "raul" in desc or "laura" in desc:
+                        self._sapi_voice.Voice = v
+                        break
+                self._sapi_voice.Rate = 0  # Velocidad normal (rango -10 a 10)
+            except Exception as e:
+                print(f"[!] Aviso SAPI: {e}")
+                self._sapi_voice = None
 
     def speak_async(self, text: str):
-        """Reproduce la voz de manera asíncrona local mediante pyttsx3."""
-        def _run():
+        """
+        Reproduce voz de manera instantánea y asíncrona.
+        Cero bloqueo del hilo de video.
+        """
+        if not text:
+            return
+
+        if self._sapi_voice is not None:
             try:
-                engine = pyttsx3.init()
-                voices = engine.getProperty('voices')
-                for v in voices:
-                    if "spanish" in v.name.lower() or "helena" in v.name.lower() or "sabina" in v.name.lower():
-                        engine.setProperty('voice', v.id)
-                        break
-                engine.setProperty('rate', 150)
-                engine.say(text)
-                engine.runAndWait()
-            except Exception as ex:
-                # En servidores cloud sin dispositivo de audio de escritorio (Streamlit Cloud), pyttsx3 puede no sonar
+                # SVSFlagsAsync = 1 (reproducción asíncrona no bloqueante)
+                self._sapi_voice.Speak(text, 1)
+                return
+            except Exception:
                 pass
 
-        thread = threading.Thread(target=_run, daemon=True)
-        thread.start()
+        # Fallback pyttsx3 si SAPI directo fallara
+        if HAS_PYTTSX3:
+            def _fallback():
+                try:
+                    engine = pyttsx3.init()
+                    engine.setProperty('rate', 155)
+                    engine.say(text)
+                    engine.runAndWait()
+                except Exception as ex:
+                    print(f"[!] Error fallback TTS: {ex}")
 
+            threading.Thread(target=_fallback, daemon=True).start()
+
+    @functools.lru_cache(maxsize=128)
     def generate_audio_bytes(self, text: str) -> bytes:
         """
-        Genera el audio en bytes (MP3) en memoria utilizando gTTS en español.
-        Permite que cualquier usuario en la web o en móvil escuche la frase en su propio navegador.
+        Genera audio MP3 en memoria con caché en RAM (LRU Cache).
+        Ideal para reproducción directa en navegador (Streamlit Cloud / móvil).
         """
         if not text or not text.strip():
             return None
@@ -50,5 +85,5 @@ class TextToSpeechManager:
             buf.seek(0)
             return buf.read()
         except Exception as e:
-            print(f"[!] Error generando audio con gTTS: {e}")
+            print(f"[!] Error generando audio caché: {e}")
             return None

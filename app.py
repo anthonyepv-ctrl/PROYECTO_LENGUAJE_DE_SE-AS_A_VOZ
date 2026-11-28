@@ -1,30 +1,26 @@
-import streamlit as st
-import cv2
-import numpy as np
-import time
 import os
 import sys
-import threading
 import base64
+import threading
 import av
-from collections import Counter
+import cv2
+import numpy as np
+import streamlit as st
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
 
-# Asegurar importación de módulos locales en 'src'
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from src.download_model import download_asl_models
 from src.recognizer import ASLRecognizer
 from src.tts_engine import TextToSpeechManager
-from src.translator import ASL_TO_SPANISH
+from src.sentence_builder import MorphosyntacticSentenceAssembler
 
 st.set_page_config(
     page_title="Traductor de Lengua de Señas a Voz",
     page_icon="🤟",
-    layout="wide"
+    layout="wide",
 )
 
-# Estilos CSS limpios y modernos
 st.markdown("""
 <style>
     .main-title {
@@ -43,11 +39,8 @@ st.markdown("""
     .sentence-box {
         background-color: #EFF6FF;
         border-radius: 12px;
-        padding: 18px 22px;
+        padding: 16px 20px;
         border: 2px solid #3B82F6;
-        min-height: 80px;
-        display: flex;
-        align-items: center;
         margin-bottom: 15px;
     }
     .sentence-text {
@@ -58,225 +51,229 @@ st.markdown("""
     }
     .pred-card {
         background-color: #F8FAFC;
-        border-radius: 12px;
-        padding: 16px 20px;
+        border-radius: 10px;
+        padding: 14px 18px;
         border-left: 6px solid #10B981;
         margin-bottom: 15px;
-        box-shadow: 0 1px 4px rgba(0,0,0,0.06);
+        box-shadow: 0 1px 3px rgba(0,0,0,0.08);
     }
     .word-active {
-        font-size: 2.3rem;
+        font-size: 2.2rem;
         font-weight: 800;
         color: #047857;
-        margin-bottom: 4px;
     }
 </style>
 """, unsafe_allow_html=True)
 
 st.markdown('<div class="main-title">🤟 Traductor de Lenguaje de Señas a Voz y Frases</div>', unsafe_allow_html=True)
-st.markdown('<div class="subtitle">Reconocimiento Inteligente de Señas (ASL) a Texto y Voz en Español</div>', unsafe_allow_html=True)
+st.markdown('<div class="subtitle">Reconocimiento de Señas (ASL / LSP Perú) y Construcción de Oraciones en Tiempo Real</div>', unsafe_allow_html=True)
 
-# Descarga automática si no existen los modelos localmente
-@st.cache_resource(show_spinner="Descargando pesos y configuración del modelo de Hugging Face...")
-def ensure_models_and_load():
-    download_asl_models()
-    rec = ASLRecognizer(confidence_threshold=0.35)
-    tts_mgr = TextToSpeechManager()
-    return rec, tts_mgr
+lsp_weights_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models_lsp", "best_model.pth")
+has_lsp_model = os.path.exists(lsp_weights_path)
 
-recognizer, tts = ensure_models_and_load()
-
-# Configuración lateral
 with st.sidebar:
     st.header("⚙️ Configuración")
-    confidence_thresh = st.slider(
-        "Umbral de certeza mínima:",
-        min_value=0.20,
-        max_value=0.85,
-        value=0.35,
-        step=0.05
+    profile_label = st.selectbox(
+        "Modelo de IA:",
+        ["ASL Base (77 clases)", "LSP Perú - PUCP"],
+        index=1 if has_lsp_model else 0,
     )
-    recognizer.confidence_threshold = confidence_thresh
-    
+    requested_profile = "lsp" if "LSP" in profile_label else "asl"
+    if requested_profile == "lsp" and not has_lsp_model:
+        st.info("No se encontró `models_lsp/best_model.pth`. Usando **ASL Base**.")
+        active_profile = "asl"
+    else:
+        active_profile = requested_profile
+
+    mode_label = st.radio(
+        "Modo de reconocimiento:",
+        ["Palabras y Frases", "Abecedario (A-Z)", "Mixto (Auto)"],
+        index=0,
+    )
+    selected_mode = {
+        "Palabras y Frases": "words",
+        "Abecedario (A-Z)": "letters",
+        "Mixto (Auto)": "auto",
+    }[mode_label]
+
+    confidence_thresh = st.slider("Umbral de confianza mínima:", 0.30, 0.90, 0.60, 0.05)
+    stability_frames = st.slider("Estabilidad (frames consecutivos):", 2, 8, 4, 1)
+
     st.divider()
-    st.header("🗣️ Guía de Señas (ASL)")
-    with st.expander("Ver lista de señas y expresiones", expanded=False):
+    st.header("📖 Guía Rápida")
+    with st.expander("Señas y frases esenciales (LSP / ASL)"):
         st.markdown("""
-        - **Hola:** Mano abierta cerca de la sien/frente saludando.
-        - **Gracias:** Mano plana saliendo de la barbilla hacia adelante.
-        - **Por favor:** Mano plana frotando en círculo sobre el pecho.
-        - **Agua:** Letra W (3 dedos) tocando los labios.
-        - **Comer:** Yemas de los dedos juntas hacia la boca.
-        - **Beber:** Mano en 'C' (vaso) inclinada a la boca.
-        - **Sí:** Puño cerrado asintiendo arriba y abajo.
-        - **No:** Índice y medio cerrándose contra el pulgar.
-        - **Te quiero:** Gesto I-L-Y (pulgar, índice y meñique estirados).
-        - **Libro:** Dos manos juntas abriéndose.
-        - **Letras:** L, Y, V, W, U, I, D, F, B, C, A, O, K.
+        - **LSP (13 esenciales):** Yo, Tú, Cómo, Bien, Sí, No, Casa, Comer, Caminar, Hermano, Mamá, Pensar, Cuánto.
+        - **Frases LSP automáticas:** *Yo + Comer* → "Quiero comer.", *Cómo + Tú* → "¿Cómo estás?", *Yo + Casa* → "Voy a casa."
+        - **ASL:** Hola, Gracias, Por favor, Agua, Comer, Beber, Ayuda, Sí, No, Te quiero.
         """)
 
-# Inicializar estados de sesión
+@st.cache_resource(show_spinner="Cargando modelo de reconocimiento...")
+def load_recognizer(profile: str = "asl"):
+    if profile == "asl":
+        download_asl_models()
+    return ASLRecognizer(confidence_threshold=0.60, mode="words", model_profile=profile)
+
+@st.cache_resource
+def load_tts():
+    return TextToSpeechManager()
+
+recognizer = load_recognizer(active_profile)
+tts = load_tts()
+sentence_assembler = MorphosyntacticSentenceAssembler()
+recognizer.confidence_threshold = confidence_thresh
+recognizer.set_mode(selected_mode)
+recognizer.stabilizer.min_consistent = stability_frames
+
 if "sentence" not in st.session_state:
     st.session_state.sentence = []
-
 if "audio_to_play" not in st.session_state:
     st.session_state.audio_to_play = None
 
-# Servidores STUN públicos de Google para WebRTC en la nube
 RTC_CONFIGURATION = RTCConfiguration(
     {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
 )
 
-# Procesador de video WebRTC para procesar cada fotograma del navegador del usuario
+
 class VideoProcessor(VideoProcessorBase):
     def __init__(self):
         self.lock = threading.Lock()
-        self.detected_word = None
-        self.detected_conf = 0.0
-        self.history_buffer = []
+        self.stable_word = None
+        self.raw_word = None
+        self.confidence = 0.0
+        self.source = None
+        self.top3 = []
+        self.pending_commits = []
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
-        # Espejar para vista natural
         img = cv2.flip(img, 1)
-        
-        # Procesar con el reconocedor de ASL
+
         ann_frame, pred_info = recognizer.process_frame(img)
-        label = pred_info.get("spanish_label")
+        stable = pred_info.get("spanish_label")
+        raw = pred_info.get("raw_spanish_label")
         conf = pred_info.get("confidence", 0.0)
 
-        # Filtro de estabilización
         with self.lock:
-            if label:
-                self.history_buffer.append(label)
-                if len(self.history_buffer) > 6:
-                    self.history_buffer.pop(0)
-                counts = Counter(self.history_buffer)
-                most_common, count = counts.most_common(1)[0]
-                if count >= 3:
-                    self.detected_word = most_common
-                    self.detected_conf = conf
-            else:
-                if len(self.history_buffer) > 0:
-                    self.history_buffer.pop(0)
-                if len(self.history_buffer) == 0:
-                    self.detected_word = None
-                    self.detected_conf = 0.0
+            self.stable_word = stable
+            self.raw_word = raw
+            self.confidence = conf
+            self.source = pred_info.get("source")
+            self.top3 = pred_info.get("top3", [])
+            if stable and pred_info.get("should_commit", False):
+                self.pending_commits.append(stable)
 
-        # Dibujar cartel sobre el video directamente
-        if self.detected_word:
-            cv2.rectangle(ann_frame, (10, 10), (420, 65), (0, 0, 0), -1)
-            cv2.putText(ann_frame, f"{self.detected_word} ({self.detected_conf*100:.0f}%)", (20, 48),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+        if stable:
+            cv2.rectangle(ann_frame, (10, 40), (420, 92), (0, 0, 0), -1)
+            cv2.putText(ann_frame, f"{stable} ({conf*100:.0f}%)", (20, 76),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 255, 0), 2)
 
         return av.VideoFrame.from_ndarray(ann_frame, format="bgr24")
 
-# Layout de dos columnas
+
 col_cam, col_info = st.columns([3, 2])
 
 with col_cam:
-    st.markdown("### 📷 Cámara Web")
-    
-    # WebRTC streamer para cámara en el navegador web (funciona en Streamlit Cloud y móvil)
+    st.markdown("### 📷 Cámara Web (WebRTC)")
     webrtc_ctx = webrtc_streamer(
-        key="asl-translator",
+        key="sign-translator",
         mode=WebRtcMode.SENDRECV,
         rtc_configuration=RTC_CONFIGURATION,
         video_processor_factory=VideoProcessor,
         media_stream_constraints={"video": True, "audio": False},
-        async_processing=True
+        async_processing=True,
     )
-    
-    st.caption("ℹ️ Haz clic en **'START'** y permite el acceso a tu cámara cuando el navegador te lo solicite.")
+    st.caption("Haz clic en **START** y permite el acceso a tu cámara. Funciona en PC, móvil y Streamlit Cloud.")
 
-# Obtener la palabra actual desde el procesador de video
-current_stable_word = None
-current_stable_conf = 0.0
+current_stable = None
+current_raw = None
+current_conf = 0.0
+current_source = None
+current_top3 = []
 
 if webrtc_ctx and webrtc_ctx.video_processor:
     with webrtc_ctx.video_processor.lock:
-        current_stable_word = webrtc_ctx.video_processor.detected_word
-        current_stable_conf = webrtc_ctx.video_processor.detected_conf
+        if webrtc_ctx.video_processor.pending_commits:
+            st.session_state.sentence.extend(webrtc_ctx.video_processor.pending_commits)
+            webrtc_ctx.video_processor.pending_commits.clear()
+        current_stable = webrtc_ctx.video_processor.stable_word
+        current_raw = webrtc_ctx.video_processor.raw_word
+        current_conf = webrtc_ctx.video_processor.confidence
+        current_source = webrtc_ctx.video_processor.source
+        current_top3 = list(webrtc_ctx.video_processor.top3)
 
 with col_info:
-    st.markdown("### 💬 Oración en Construcción")
-    
-    # Oración actual
-    frase_str = " ".join(st.session_state.sentence)
+    st.markdown("### 💬 Oración Natural Ensamblada")
+    frase_mostrar = sentence_assembler.assemble(st.session_state.sentence)
     st.markdown(f"""
     <div class="sentence-box">
-        <div class="sentence-text">{frase_str if frase_str else "<i>(Haz una seña y pulsa '➕ Agregar palabra' para formar tu frase)</i>"}</div>
+        <div class="sentence-text">{frase_mostrar if frase_mostrar else "<i>(Haz señas para formar tu frase...)</i>"}</div>
     </div>
     """, unsafe_allow_html=True)
-    
-    # Botones de control de oración
-    col_b1, col_b2, col_b3 = st.columns([1.5, 1, 1])
-    
-    with col_b1:
-        # Botón para añadir la palabra detectada
-        btn_add = st.button("➕ Agregar palabra", use_container_width=True, type="primary")
-        if btn_add:
-            if current_stable_word:
-                st.session_state.sentence.append(current_stable_word)
-                st.rerun()
-            else:
-                st.warning("Mantén una seña frente a la cámara antes de presionar Agregar.")
 
-    with col_b2:
+    c_b1, c_b2, c_b3 = st.columns(3)
+    with c_b1:
+        if st.button("➕ Agregar", use_container_width=True):
+            if current_stable:
+                st.session_state.sentence.append(current_stable)
+                st.rerun()
+    with c_b2:
         if st.button("⬅️ Borrar", use_container_width=True):
             if st.session_state.sentence:
                 st.session_state.sentence.pop()
                 st.rerun()
-
-    with col_b3:
+    with c_b3:
         if st.button("🗑️ Limpiar", use_container_width=True):
             st.session_state.sentence = []
             st.session_state.audio_to_play = None
+            recognizer.reset_state()
             st.rerun()
 
-    st.markdown("---")
-    
-    # Botón para reproducir la oración completa
-    btn_speak = st.button("🔊 Reproducir Oración en Voz Alta", use_container_width=True)
-    if btn_speak:
-        if st.session_state.sentence:
-            oracion_completa = " ".join(st.session_state.sentence)
-            # 1. Locución en el sistema local si se corre en escritorio
-            tts.speak_async(oracion_completa)
-            # 2. Generar audio MP3 para el navegador
-            audio_bytes = tts.generate_audio_bytes(oracion_completa)
-            st.session_state.audio_to_play = audio_bytes
+    if st.button("🔊 Reproducir Oración en Voz Alta", use_container_width=True, type="primary"):
+        if frase_mostrar:
+            tts.speak_async(frase_mostrar)
+            st.session_state.audio_to_play = tts.generate_audio_bytes(frase_mostrar)
         else:
-            st.warning("Agrega primero algunas palabras a la oración.")
-            
-    # Reproductor HTML + Audio nativo de Streamlit
+            st.warning("Agrega primero algunas señas a la oración.")
+
     if st.session_state.audio_to_play:
         b64_audio = base64.b64encode(st.session_state.audio_to_play).decode()
-        # Inyectar audio HTML con autoplay forzado por Javascript y reproductor visible
         audio_html = f"""
         <audio id="audioPlayer" autoplay controls style="width: 100%; margin-top: 8px;">
             <source src="data:audio/mp3;base64,{b64_audio}" type="audio/mp3">
-            Tu navegador no soporta el reproductor de audio.
         </audio>
         <script>
-            var player = document.getElementById('audioPlayer');
-            if (player) {{
-                player.currentTime = 0;
-                player.play().catch(function(error) {{
-                    console.log("Autoplay bloqueado por políticas del navegador:", error);
-                }});
-            }}
+            var p = document.getElementById('audioPlayer');
+            if (p) {{ p.currentTime = 0; p.play().catch(function(){{}}); }}
         </script>
         """
-        st.components.v1.html(audio_html, height=65)
+        st.components.v1.html(audio_html, height=60)
 
-    st.markdown("### 🎯 Seña Fijada en Pantalla")
-    if current_stable_word:
+    st.markdown("### 🎯 Seña Actual en Pantalla")
+    if current_stable:
+        source_names = {"word_rules": "Reglas", "letter_geometry": "Geometría", "neural_net": "Red Neuronal"}
+        src_tag = source_names.get(current_source, "Estable")
         st.markdown(f"""
         <div class="pred-card">
-            <div class="word-active">{current_stable_word}</div>
-            <div>Certeza: <b>{current_stable_conf*100:.1f}%</b></div>
+            <div class="word-active">{current_stable}</div>
+            <div>Confianza: <b>{current_conf*100:.1f}%</b> · Origen: <b>{src_tag}</b></div>
         </div>
         """, unsafe_allow_html=True)
+    elif current_raw:
+        st.info(f"⏳ Confirmando seña: {current_raw}...")
     else:
-        st.info("Coloca tu mano y realiza una seña. Aparecerá aquí para agregarla.")
+        st.info("🖐️ Esperando seña estable frente a la cámara...")
+
+    if len(current_top3) > 1:
+        st.caption("🔄 Alternativas rápidas (Top-3):")
+        alt_cols = st.columns(min(3, len(current_top3)))
+        for idx, item in enumerate(current_top3[:3]):
+            lbl_alt = item["spanish"]
+            prob_alt = item["prob"]
+            with alt_cols[idx]:
+                if st.button(f"{lbl_alt} ({prob_alt*100:.0f}%)", key=f"top3_{idx}_{lbl_alt}", use_container_width=True):
+                    if st.session_state.sentence:
+                        st.session_state.sentence[-1] = lbl_alt
+                    else:
+                        st.session_state.sentence.append(lbl_alt)
+                    st.rerun()
