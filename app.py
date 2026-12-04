@@ -122,10 +122,20 @@ if "sentence" not in st.session_state:
 if "audio_to_play" not in st.session_state:
     st.session_state.audio_to_play = None
 
-# Servidores STUN públicos de Google para WebRTC en la nube
+# Servidores STUN públicos para WebRTC en la nube
 RTC_CONFIGURATION = RTCConfiguration(
-    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
+    {
+        "iceServers": [
+            {"urls": ["stun:stun.l.google.com:19302"]},
+            {"urls": ["stun:stun1.l.google.com:19302"]},
+            {"urls": ["stun:stun2.l.google.com:19302"]},
+            {"urls": ["stun:stun.cloudflare.com:3478"]},
+        ]
+    }
 )
+
+# Lock global para proteger MediaPipe Holistic y PyTorch entre hilos de WebRTC
+inference_lock = threading.Lock()
 
 # Procesador de video WebRTC para procesar cada fotograma del navegador del usuario
 class VideoProcessor(VideoProcessorBase):
@@ -139,11 +149,17 @@ class VideoProcessor(VideoProcessorBase):
         img = frame.to_ndarray(format="bgr24")
         # Espejar para vista natural
         img = cv2.flip(img, 1)
-        
-        # Procesar con el reconocedor de ASL
-        ann_frame, pred_info = recognizer.process_frame(img)
-        label = pred_info.get("spanish_label")
-        conf = pred_info.get("confidence", 0.0)
+
+        try:
+            # Procesar con el reconocedor de ASL de forma segura entre hilos
+            with inference_lock:
+                ann_frame, pred_info = recognizer.process_frame(img)
+            label = pred_info.get("spanish_label")
+            conf = pred_info.get("confidence", 0.0)
+        except Exception:
+            ann_frame = img
+            label = None
+            conf = 0.0
 
         # Filtro de estabilización
         with self.lock:
@@ -176,27 +192,46 @@ col_cam, col_info = st.columns([3, 2])
 
 with col_cam:
     st.markdown("### 📷 Cámara Web")
-    
-    # WebRTC streamer para cámara en el navegador web (funciona en Streamlit Cloud y móvil)
-    webrtc_ctx = webrtc_streamer(
-        key="asl-translator",
-        mode=WebRtcMode.SENDRECV,
-        rtc_configuration=RTC_CONFIGURATION,
-        video_processor_factory=VideoProcessor,
-        media_stream_constraints={"video": True, "audio": False},
-        async_processing=True
+    cam_mode = st.radio(
+        "Modo de captura:",
+        ["Streaming en Vivo (WebRTC)", "Foto Instantánea (Alternativo si la red bloquea WebRTC)"],
+        horizontal=True
     )
-    
-    st.caption("ℹ️ Haz clic en **'START'** y permite el acceso a tu cámara cuando el navegador te lo solicite.")
 
-# Obtener la palabra actual desde el procesador de video
-current_stable_word = None
-current_stable_conf = 0.0
+    current_stable_word = None
+    current_stable_conf = 0.0
 
-if webrtc_ctx and webrtc_ctx.video_processor:
-    with webrtc_ctx.video_processor.lock:
-        current_stable_word = webrtc_ctx.video_processor.detected_word
-        current_stable_conf = webrtc_ctx.video_processor.detected_conf
+    if cam_mode == "Streaming en Vivo (WebRTC)":
+        # WebRTC streamer para cámara en el navegador web (funciona en Streamlit Cloud y móvil)
+        webrtc_ctx = webrtc_streamer(
+            key="asl-translator",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTC_CONFIGURATION,
+            video_processor_factory=VideoProcessor,
+            media_stream_constraints={
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                "audio": False,
+            },
+            async_processing=True
+        )
+        st.caption("ℹ️ Haz clic en **'START'** y permite el acceso a tu cámara. Si se queda cargando por bloqueo de red, cambia a **'Foto Instantánea'**.")
+
+        if webrtc_ctx and webrtc_ctx.video_processor:
+            with webrtc_ctx.video_processor.lock:
+                current_stable_word = webrtc_ctx.video_processor.detected_word
+                current_stable_conf = webrtc_ctx.video_processor.detected_conf
+    else:
+        img_file = st.camera_input("Toma una foto realizando la seña")
+        if img_file is not None:
+            file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
+            img_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+            if img_bgr is not None:
+                img_bgr = cv2.flip(img_bgr, 1)
+                with inference_lock:
+                    ann_frame, pred_info = recognizer.process_frame(img_bgr)
+                current_stable_word = pred_info.get("spanish_label")
+                current_stable_conf = pred_info.get("confidence", 0.0)
+                st.image(cv2.cvtColor(ann_frame, cv2.COLOR_BGR2RGB), caption="Landmarks detectados", use_container_width=True)
 
 with col_info:
     st.markdown("### 💬 Oración en Construcción")
