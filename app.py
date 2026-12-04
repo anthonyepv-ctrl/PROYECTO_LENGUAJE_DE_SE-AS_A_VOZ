@@ -8,7 +8,13 @@ import threading
 import base64
 import av
 from collections import Counter
-from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
+from streamlit_webrtc import (
+    webrtc_streamer,
+    VideoProcessorBase,
+    RTCConfiguration,
+    WebRtcMode,
+    get_hf_ice_servers,
+)
 
 # Asegurar importación de módulos locales en 'src'
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -122,17 +128,32 @@ if "sentence" not in st.session_state:
 if "audio_to_play" not in st.session_state:
     st.session_state.audio_to_play = None
 
-# Servidores STUN públicos para WebRTC en la nube
-RTC_CONFIGURATION = RTCConfiguration(
-    {
-        "iceServers": [
-            {"urls": ["stun:stun.l.google.com:19302"]},
-            {"urls": ["stun:stun1.l.google.com:19302"]},
-            {"urls": ["stun:stun2.l.google.com:19302"]},
-            {"urls": ["stun:stun.cloudflare.com:3478"]},
-        ]
-    }
-)
+# Servidores STUN públicos y soporte TURN (si se configura HF_TOKEN en Secrets de Streamlit Cloud)
+def get_rtc_configuration():
+    ice_servers = [
+        {"urls": ["stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun1.l.google.com:19302"]},
+        {"urls": ["stun:stun2.l.google.com:19302"]},
+        {"urls": ["stun:stun.cloudflare.com:3478"]},
+    ]
+    hf_token = None
+    try:
+        hf_token = st.secrets.get("HF_TOKEN")
+    except Exception:
+        pass
+    if not hf_token:
+        hf_token = os.environ.get("HF_TOKEN")
+
+    if hf_token:
+        try:
+            ice_servers = get_hf_ice_servers(token=hf_token) + ice_servers
+        except Exception:
+            pass
+
+    return RTCConfiguration({"iceServers": ice_servers})
+
+
+RTC_CONFIGURATION = get_rtc_configuration()
 
 # Lock global para proteger MediaPipe Holistic y PyTorch entre hilos de WebRTC
 inference_lock = threading.Lock()
